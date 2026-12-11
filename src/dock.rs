@@ -6,6 +6,7 @@ use std::{
     path::PathBuf,
     ptr,
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,8 @@ const DRAG_PREVIEW_SIZE: i32 = 50;
 const INSERTION_OPACITY: u32 = 230; // 90% on an 8-bit alpha scale
 const ANIMATE: usize = 1;
 const COLLAPSE: usize = 2;
+const CLICK_DURATION: Duration = Duration::from_millis(150);
+const PRESSED_SCALE: f32 = 0.86;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DockEdge {
@@ -172,7 +175,7 @@ struct State {
     config: PathBuf,
     layout: Layout,
     inbox: Inbox,
-    icons: RefCell<HashMap<PathBuf, ShellIcon>>,
+    icons: RefCell<HashMap<PathBuf, DockIcon>>,
     first: usize,
     collapsed: bool,
     menu_open: bool,
@@ -181,6 +184,7 @@ struct State {
     hover: Option<usize>,
     focus: Option<usize>,
     zoom: Vec<f32>,
+    click: Option<(usize, Instant)>,
     pressed: Option<Press>,
     notice: Option<&'static str>,
 }
@@ -262,17 +266,18 @@ impl State {
         Some(gap.clamp(0, count as i32) as usize)
     }
 
-    fn icon(&self, item: &Shortcut) -> HICON {
-        self.icons
-            .borrow_mut()
+    fn draw_icon(&self, dc: HDC, item: &Shortcut, bounds: RECT) -> bool {
+        let mut icons = self.icons.borrow_mut();
+        let icon = icons
             .entry(item.path.clone())
-            .or_insert_with(|| ShellIcon::load(&item.path, 48))
-            .0
+            .or_insert_with(|| DockIcon::load(&item.path));
+        icon.draw(dc, bounds)
     }
 
     fn reset_hover(&mut self) {
         self.hover = None;
         self.zoom.clear();
+        self.click = None;
     }
 }
 
@@ -313,6 +318,7 @@ impl Dock {
             hover: None,
             focus: None,
             zoom: Vec::new(),
+            click: None,
             pressed: None,
             notice: None,
         }));
@@ -491,7 +497,8 @@ fn animate(hwnd: HWND, state: &RefCell<State>) {
     let hover = state.hover.filter(|&item| item < count);
     let smooth = state.animate;
     state.zoom.resize(count, 0.0);
-    let mut moving = false;
+    state.click = state.click.filter(|&(_, started)| smooth && started.elapsed() < CLICK_DURATION);
+    let mut moving = state.click.is_some();
     for (index, value) in state.zoom.iter_mut().enumerate() {
         let target = if smooth {
             magnification(index, hover)
@@ -523,7 +530,7 @@ struct DragPreview {
 }
 
 impl DragPreview {
-    fn new(owner: HWND, icon: HICON) -> Option<Self> {
+    fn new(owner: HWND, state: &State, item: &Shortcut) -> Option<Self> {
         let dpi = dpi(owner);
         let size = px(DRAG_PREVIEW_SIZE, dpi);
         let icon_size = px(ICON, dpi);
@@ -541,7 +548,7 @@ impl DragPreview {
                 on_matte(matte, [31, 45, 62], 192),
                 on_matte(matte, [196, 226, 252], 180),
             );
-            if !draw_icon(dc, icon, sized(inset, inset, icon_size, icon_size)) {
+            if !state.draw_icon(dc, item, sized(inset, inset, icon_size, icon_size)) {
                 rounded_rect(
                     dc,
                     sized(inset + icon_size / 6, inset, icon_size * 2 / 3, icon_size),
@@ -627,7 +634,7 @@ fn update_reorder(hwnd: HWND, state: &RefCell<State>, point: POINT) {
             .layout
             .shortcuts
             .get(dock.first + press.slot)
-            .and_then(|item| DragPreview::new(hwnd, dock.icon(item)));
+            .and_then(|item| DragPreview::new(hwnd, &dock, item));
         dock.reset_hover();
         unsafe { KillTimer(hwnd, ANIMATE) };
         ReorderDrag { insertion, preview }
@@ -716,6 +723,7 @@ unsafe extern "system" fn window_proc(
             WM_SETTINGCHANGE => {
                 cancel_press(hwnd, state);
                 state.borrow_mut().animate = animations_enabled();
+                animate(hwnd, state);
                 place(hwnd, state);
             }
             WM_MOUSEMOVE if state.borrow().pressed.is_some() => {
@@ -781,6 +789,7 @@ unsafe extern "system" fn window_proc(
                 if let Some(hit) = hit {
                     let mut dock = state.borrow_mut();
                     dock.focus = None;
+                    dock.click = None;
                     dock.pressed = Some(Press {
                         slot: hit,
                         start,
@@ -790,6 +799,7 @@ unsafe extern "system" fn window_proc(
                     KillTimer(hwnd, COLLAPSE);
                     SetCapture(hwnd);
                     redraw(hwnd);
+                    UpdateWindow(hwnd);
                 }
             }
             WM_LBUTTONUP => finish_press(hwnd, state, coords(lparam)),
@@ -866,7 +876,9 @@ fn add_shortcuts(
     let mut dock = state.borrow_mut();
     let mut accepted = 0;
     let mut additions = Vec::new();
-    for path in paths.filter(|path| path.is_absolute()) {
+    for path in
+        paths.filter(|path| path.is_absolute() || windows::SystemFolder::from_path(path).is_some())
+    {
         accepted += 1;
         if !dock
             .layout
@@ -897,15 +909,24 @@ fn add_shortcuts(
 }
 
 fn activate(hwnd: HWND, state: &RefCell<State>, slot: usize) {
-    let dock = state.borrow();
+    let mut dock = state.borrow_mut();
     let count = dock.count(client_length(hwnd, dock.edge));
-    let item = (slot < count).then(|| dock.layout.shortcuts[dock.first + slot].path.clone());
-    drop(dock);
-    if let Some(path) = item {
-        let error = windows::open(&path).err();
-        state.borrow_mut().notice = error.map(|_| "无法打开快捷方式");
-        redraw(hwnd);
+    if slot >= count {
+        return;
     }
+    let path = dock.layout.shortcuts[dock.first + slot].path.clone();
+    let animate_click = dock.animate;
+    if animate_click {
+        dock.click = Some((slot, Instant::now()));
+    }
+    drop(dock);
+    if animate_click {
+        animate(hwnd, state);
+        unsafe { UpdateWindow(hwnd) };
+    }
+    let error = windows::open(&path).err();
+    state.borrow_mut().notice = error.map(|_| "无法打开快捷方式");
+    redraw(hwnd);
 }
 
 fn menu_anchor(hwnd: HWND, edge: DockEdge, slot: Option<usize>) -> POINT {
@@ -933,6 +954,7 @@ fn reorder(hwnd: HWND, state: &RefCell<State>, from: usize, to: usize) {
     let mut dock = state.borrow_mut();
     let count = dock.count(client_length(hwnd, dock.edge));
     if from < count && to < count && from != to {
+        dock.click = None;
         let (from, to) = (dock.first + from, dock.first + to);
         let _ = dock.save(|layout| {
             let item = layout.shortcuts.remove(from);
@@ -1142,16 +1164,102 @@ fn draw_icon(dc: HDC, icon: HICON, bounds: RECT) -> bool {
         }
 }
 
+struct DockIcon {
+    original: Option<Frame>,
+    sizes: HashMap<(i32, i32), Frame>,
+}
+
+impl DockIcon {
+    fn load(path: &std::path::Path) -> Self {
+        // Some jumbo Shell entries contain only a small icon on a large
+        // transparent canvas. Use the extra-large list for those entries.
+        let original = Self::rasterize(ShellIcon::load(path, 256))
+            .filter(|image| image.has_large_artwork(48))
+            .or_else(|| Self::rasterize(ShellIcon::load(path, 48)));
+        Self {
+            original,
+            sizes: HashMap::new(),
+        }
+    }
+
+    fn rasterize(icon: ShellIcon) -> Option<Frame> {
+        if icon.0.is_null() {
+            return None;
+        }
+        let mut info = ICONINFO::default();
+        let mut bitmap = BITMAP::default();
+        unsafe {
+            if GetIconInfo(icon.0, &mut info) == 0 {
+                return None;
+            }
+            let monochrome = info.hbmColor.is_null();
+            let dib = if monochrome { info.hbmMask } else { info.hbmColor };
+            GetObjectW(dib, size_of::<BITMAP>() as i32, (&mut bitmap as *mut BITMAP).cast());
+            DeleteObject(info.hbmMask);
+            if !monochrome {
+                DeleteObject(info.hbmColor);
+            }
+            if monochrome {
+                bitmap.bmHeight /= 2;
+            }
+        }
+        let bounds = sized(0, 0, bitmap.bmWidth, bitmap.bmHeight);
+        Frame::render(ptr::null_mut(), bitmap.bmWidth, bitmap.bmHeight, |dc, matte| {
+            fill(dc, bounds, color(matte.into(), matte.into(), matte.into()));
+            draw_icon(dc, icon.0, bounds);
+        })
+    }
+
+    fn draw(&mut self, dc: HDC, bounds: RECT) -> bool {
+        let Some(source) = &self.original else {
+            return false;
+        };
+        let size = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+        let original = source.size();
+        if size == (original.cx, original.cy) {
+            return source.blend_at(dc, bounds.left, bounds.top);
+        }
+        if let Some(image) = self.sizes.get(&size) {
+            return image.blend_at(dc, bounds.left, bounds.top);
+        }
+        let Some(image) = source.resized(size.0, size.1) else {
+            return false;
+        };
+        let drawn = image.blend_at(dc, bounds.left, bounds.top);
+        if self.sizes.len() >= 16 {
+            self.sizes.clear();
+        }
+        self.sizes.insert(size, image);
+        drawn
+    }
+}
+
+fn release_scale(progress: f32) -> f32 {
+    let remaining = 1.0 - progress.clamp(0.0, 1.0);
+    1.0 - (1.0 - PRESSED_SCALE) * remaining.powi(3)
+}
+
 fn present(hwnd: HWND, state: &State) -> bool {
     let mut rect = RECT::default();
     unsafe { GetClientRect(hwnd, &mut rect) };
+    let click = state.click.map(|(slot, started)| {
+        let progress = started.elapsed().as_secs_f32() / CLICK_DURATION.as_secs_f32();
+        (slot, release_scale(progress))
+    });
     Frame::render(ptr::null_mut(), rect.right, rect.bottom, |dc, matte| {
-        paint(hwnd, dc, matte, rect, state)
+        paint(hwnd, dc, matte, rect, state, click)
     })
     .is_some_and(|frame| frame.present(hwnd))
 }
 
-fn paint(hwnd: HWND, dc: HDC, matte: u8, surface: RECT, state: &State) {
+fn paint(
+    hwnd: HWND,
+    dc: HDC,
+    matte: u8,
+    surface: RECT,
+    state: &State,
+    click: Option<(usize, f32)>,
+) {
     let dpi = dpi(hwnd);
     let orientation = state.edge;
     let length = client_length(hwnd, state.edge);
@@ -1210,9 +1318,17 @@ fn paint(hwnd: HWND, dc: HDC, matte: u8, surface: RECT, state: &State) {
             continue;
         }
         let zoom = state.zoom.get(slot).copied().unwrap_or_default();
-        let size = ICON + (zoom * 20.0).round() as i32;
+        let scale = if state.animate && is_pressed {
+            PRESSED_SCALE
+        } else {
+            click.filter(|&(item, _)| item == slot)
+                .map_or(1.0, |(_, scale)| scale)
+        };
+        let normal_size = ICON + (zoom * 20.0).round() as i32;
+        let size = (normal_size as f32 * scale).round() as i32;
         let bottom = depth - 11 - (zoom * 10.0).round() as i32;
-        if state.focus == Some(slot) || is_pressed {
+        let top = bottom - normal_size + (normal_size - size) / 2;
+        if state.focus == Some(slot) {
             rounded_rect(
                 dc,
                 dip(center - 24, depth - 51, 48, 45),
@@ -1221,15 +1337,15 @@ fn paint(hwnd: HWND, dc: HDC, matte: u8, surface: RECT, state: &State) {
                 color(207, 235, 255),
             );
         }
-        if !draw_icon(
+        if !state.draw_icon(
             dc,
-            state.icon(item),
-            dip(center - size / 2, bottom - size, size, size),
+            item,
+            dip(center - size / 2, top, size, size),
         ) {
             let placeholder = on_matte(matte, [196, 222, 246], 150);
             rounded_rect(
                 dc,
-                dip(center - size / 3, bottom - size, size * 2 / 3, size),
+                dip(center - size / 3, top, size * 2 / 3, size),
                 px(7, dpi),
                 placeholder,
                 edge,
@@ -1370,6 +1486,18 @@ mod tests {
     use super::*;
     use ::windows::Win32::System::Ole::{DROPEFFECT_LINK, OleInitialize, OleUninitialize};
 
+    #[test]
+    fn releasing_a_click_restores_the_icon_scale_without_overshoot() {
+        let mut previous = release_scale(0.0);
+        assert_eq!(previous, PRESSED_SCALE);
+        for step in 1..=20 {
+            let scale = release_scale(step as f32 / 20.0);
+            assert!((previous..=1.0).contains(&scale));
+            previous = scale;
+        }
+        assert_eq!(previous, 1.0);
+    }
+
     fn drag_first_past_second(dock: &Dock) {
         let hwnd = dock.visible_window().unwrap();
         let edge = dock.edge();
@@ -1424,7 +1552,7 @@ mod tests {
             unsafe { GetClientRect(hwnd, &mut client) };
             let marker = point(PADDING + 2 * SLOT, depth - 29);
             Frame::render(ptr::null_mut(), client.right, client.bottom, |dc, matte| {
-                paint(hwnd, dc, matte, client, &state);
+                paint(hwnd, dc, matte, client, &state, None);
                 assert_eq!(
                     unsafe { GetPixel(dc, marker.x, marker.y) },
                     on_matte(matte, DESKTOP_SURFACE_TINT, INSERTION_OPACITY)
@@ -1617,5 +1745,20 @@ mod tests {
             assert!(!saved.enabled && saved.auto_hide);
             assert_eq!(saved.shortcuts[0].path, second);
         }
+
+        let recycle_bin = PathBuf::from(windows::SystemFolder::RecycleBin.parsing_name());
+        let effect = file_drag::deliver_files(
+            hwnd,
+            ptr::null_mut(),
+            Rc::clone(&drag),
+            inbox,
+            std::slice::from_ref(&recycle_bin),
+            true,
+        )
+        .unwrap();
+        assert_eq!(effect, DROPEFFECT_LINK);
+        let saved: Layout =
+            serde_json::from_slice(&fs::read(&dock.state.borrow().config).unwrap()).unwrap();
+        assert!(saved.shortcuts.iter().any(|item| item.path == recycle_bin));
     }
 }

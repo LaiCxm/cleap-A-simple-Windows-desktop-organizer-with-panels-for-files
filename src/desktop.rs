@@ -1,17 +1,38 @@
-use std::{collections::HashSet, ptr};
+use std::{collections::HashSet, io, ptr};
+
+use windows::{
+    Win32::{
+        System::{
+            Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IServiceProvider},
+            Variant::VARIANT,
+        },
+        UI::Shell::{
+            FOLDERVIEWMODE, IFolderView2, IShellBrowser, IShellView, IShellWindows,
+            SID_STopLevelBrowser, SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
+        },
+    },
+    core::Interface,
+};
 
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, RECT},
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND, RECT},
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
             Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect},
         },
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
+        System::Registry::{
+            HKEY_CURRENT_USER, REG_DWORD, RRF_RT_REG_DWORD, RegGetValueW, RegSetKeyValueW,
+        },
         UI::WindowsAndMessaging::*,
     },
     w,
 };
+
+use crate::windows::{SystemFolder, wide};
+
+const DESKTOP_ICONS: *const u16 =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel");
 
 pub fn shell() -> HWND {
     unsafe { GetShellWindow() }
@@ -66,35 +87,61 @@ pub fn icon_size() -> i32 {
         .unwrap_or(48)
 }
 
-fn live_icon_size() -> Option<i32> {
-    use windows::{
-        Win32::{
-            System::{
-                Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IServiceProvider},
-                Variant::VARIANT,
-            },
-            UI::Shell::{
-                FOLDERVIEWMODE, IFolderView2, IShellBrowser, IShellWindows, SID_STopLevelBrowser,
-                SWC_DESKTOP, SWFO_NEEDDISPATCH, ShellWindows,
-            },
-        },
-        core::Interface,
-    };
+pub fn set_icon_hidden(folder: SystemFolder, hidden: bool) -> io::Result<bool> {
+    let name = wide(folder.desktop_icon_value());
+    let desired = u32::from(hidden);
+    let mut value = 0u32;
+    let mut bytes = size_of::<u32>() as u32;
     unsafe {
-        let shell: IShellWindows =
-            CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER).ok()?;
+        let status = RegGetValueW(
+            HKEY_CURRENT_USER,
+            DESKTOP_ICONS,
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            ptr::null_mut(),
+            (&mut value as *mut u32).cast(),
+            &mut bytes,
+        );
+        match status {
+            ERROR_SUCCESS if value == desired => return Ok(false),
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND => {}
+            status => return Err(io::Error::from_raw_os_error(status as i32)),
+        }
+        let status = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            DESKTOP_ICONS,
+            name.as_ptr(),
+            REG_DWORD,
+            (&desired as *const u32).cast(),
+            size_of::<u32>() as u32,
+        );
+        if status == ERROR_SUCCESS {
+            Ok(true)
+        } else {
+            Err(io::Error::from_raw_os_error(status as i32))
+        }
+    }
+}
+
+pub fn refresh_icons() -> windows::core::Result<()> {
+    unsafe { desktop_view()?.Refresh() }
+}
+
+fn desktop_view() -> windows::core::Result<IShellView> {
+    unsafe {
+        let shell: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER)?;
         let empty = VARIANT::default();
         let mut hwnd = 0;
-        let item = shell
-            .FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)
-            .ok()?;
-        let provider = item.cast::<IServiceProvider>().ok()?;
-        let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).ok()?;
-        let view = browser
-            .QueryActiveShellView()
-            .ok()?
-            .cast::<IFolderView2>()
-            .ok()?;
+        let item = shell.FindWindowSW(&empty, &empty, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH)?;
+        let provider = item.cast::<IServiceProvider>()?;
+        let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser)?;
+        browser.QueryActiveShellView()
+    }
+}
+
+fn live_icon_size() -> Option<i32> {
+    let view = desktop_view().ok()?.cast::<IFolderView2>().ok()?;
+    unsafe {
         let mut mode = FOLDERVIEWMODE::default();
         let mut size = 0;
         view.GetViewModeAndIconSize(&mut mode, &mut size).ok()?;

@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -25,7 +25,10 @@ use windows_sys::{
                 GetAsyncKeyState, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT,
                 TrackMouseEvent, VK_LBUTTON,
             },
-            Shell::{SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW},
+            Shell::{
+                SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES,
+                SHGetFileInfoW,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -39,7 +42,7 @@ use crate::{
     geometry::{self, DEFAULT_SIZE, Drag, Edge, dimensions, px, sized},
     layered,
     storage::{self, Storage, same_path},
-    windows,
+    windows::{self, SystemFolder},
 };
 
 const CLASS: *const u16 = w!("RustDesktopOrganizerPane");
@@ -69,6 +72,8 @@ struct BoxLayout {
 #[derive(Deserialize, Serialize)]
 struct Layout {
     boxes: Vec<BoxLayout>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    managed_desktop_icons: BTreeSet<SystemFolder>,
 }
 
 impl Layout {
@@ -94,9 +99,13 @@ impl Layout {
                         paths: single.paths,
                         ..Default::default()
                     }],
+                    managed_desktop_icons: BTreeSet::new(),
                 },
             },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Self { boxes: vec![] },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self {
+                boxes: vec![],
+                managed_desktop_icons: BTreeSet::new(),
+            },
             Err(error) => return Err(error),
         };
         if layout.boxes.is_empty() {
@@ -114,6 +123,14 @@ impl Layout {
             }
         }
         Ok(layout)
+    }
+
+    fn system_folders(&self) -> BTreeSet<SystemFolder> {
+        self.boxes
+            .iter()
+            .flat_map(|pane| &pane.paths)
+            .filter_map(|path| SystemFolder::from_path(path))
+            .collect()
     }
 
     fn write(&self, path: &Path) -> io::Result<()> {
@@ -154,10 +171,13 @@ struct Session {
     icon_size: Cell<i32>,
     display_change_window: Cell<Option<HWND>>,
     docks: RefCell<Vec<Dock>>,
+    manage_desktop_icons: bool,
+    managed_desktop_icons: RefCell<BTreeSet<SystemFolder>>,
+    refresh_desktop_icons: Cell<bool>,
 }
 
 impl Session {
-    fn new(config: PathBuf, desktop: PathBuf) -> Self {
+    fn new(config: PathBuf, desktop: PathBuf, manage_desktop_icons: bool) -> Self {
         let root = config.with_file_name("files");
         Self {
             config,
@@ -168,6 +188,9 @@ impl Session {
             icon_size: Cell::new(desktop::icon_size()),
             display_change_window: Cell::new(None),
             docks: RefCell::new(Vec::new()),
+            manage_desktop_icons,
+            managed_desktop_icons: RefCell::new(BTreeSet::new()),
+            refresh_desktop_icons: Cell::new(false),
         }
     }
 
@@ -235,16 +258,63 @@ impl Session {
             .filter(|(window, _)| *window != exclude)
             .map(|(_, pane)| pane.borrow().layout.clone())
             .collect();
-        Layout { boxes }
+        Layout {
+            boxes,
+            managed_desktop_icons: self.managed_desktop_icons.borrow().clone(),
+        }
+    }
+
+    fn persist_layout(&self, mut layout: Layout) -> io::Result<bool> {
+        if !self.manage_desktop_icons {
+            return layout.write(&self.config).map(|()| false);
+        }
+
+        let desired = layout.system_folders();
+        let mut managed = desired.clone();
+        let mut failed = false;
+        // Show removed icons before forgetting them. Keep failed restores in the
+        // saved layout so the next save or app launch can retry.
+        for &folder in layout.managed_desktop_icons.difference(&desired) {
+            if self.set_desktop_icon_hidden(folder, false).is_err() {
+                managed.insert(folder);
+                failed = true;
+            }
+        }
+        layout.managed_desktop_icons = managed;
+        let result = layout.write(&self.config);
+        if result.is_ok() {
+            self.managed_desktop_icons.replace(layout.managed_desktop_icons);
+            // Save the owning layout before hiding any new icons.
+            for folder in desired {
+                failed |= self.set_desktop_icon_hidden(folder, true).is_err();
+            }
+        }
+        if self.refresh_desktop_icons.get() {
+            let refresh_failed = desktop::refresh_icons().is_err();
+            self.refresh_desktop_icons.set(refresh_failed);
+            failed |= refresh_failed;
+        }
+        result.map(|()| failed)
+    }
+
+    fn set_desktop_icon_hidden(&self, folder: SystemFolder, hidden: bool) -> io::Result<()> {
+        if desktop::set_icon_hidden(folder, hidden)? {
+            self.refresh_desktop_icons.set(true);
+        }
+        Ok(())
     }
 
     fn save(&self, pane: Option<&RefCell<Pane>>) -> io::Result<()> {
-        let result = self.layout(ptr::null_mut()).write(&self.config);
+        let result = self.persist_layout(self.layout(ptr::null_mut()));
         self.dirty.set(result.is_err());
         if let Some(pane) = pane {
-            pane.borrow_mut().notice = result.is_err().then_some("保存失败");
+            pane.borrow_mut().notice = match result {
+                Err(_) => Some("保存失败"),
+                Ok(true) => Some("无法更新桌面系统图标"),
+                Ok(false) => None,
+            };
         }
-        result
+        result.map(|_| ())
     }
 
     fn add(&self, source: HWND) -> io::Result<()> {
@@ -522,15 +592,19 @@ fn window_bounds(hwnd: HWND) -> Option<RECT> {
     (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
 }
 
-pub fn run(config: PathBuf) -> io::Result<()> {
+pub fn run(config: PathBuf, manage_desktop_icons: bool) -> io::Result<()> {
     let mut layout = Layout::read(&config)
         .map_err(|error| io::Error::other(format!("无法读取布局 {}\n{error}", config.display())))?;
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let _ole = OleApartment::enter()?;
-    let session = Session::new(config, windows::desktop_dir()?);
+    let session = Session::new(config, windows::desktop_dir()?, manage_desktop_icons);
     if session.recover(&mut layout)? {
         layout.write(&session.config)?;
     }
+    let sync_icons = manage_desktop_icons
+        && (!layout.managed_desktop_icons.is_empty() || !layout.system_folders().is_empty());
+    session.managed_desktop_icons.replace(layout.managed_desktop_icons);
+    session.refresh_desktop_icons.set(sync_icons);
 
     let result = (|| {
         register_class()?;
@@ -547,6 +621,10 @@ pub fn run(config: PathBuf) -> io::Result<()> {
         }
         if let Some(&window) = session.windows().first() {
             session.align_desktop_window(window);
+            if sync_icons {
+                let _ = session.save(session.pane(window).as_deref());
+                redraw(window);
+            }
         }
         message_loop()
     })();
@@ -1169,7 +1247,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 {
                     state.borrow_mut().notice = Some("请先将文件拖出收纳格");
                     redraw(hwnd);
-                } else if session.layout(hwnd).write(&session.config).is_ok() {
+                } else if session.persist_layout(session.layout(hwnd)).is_ok() {
                     session.dirty.set(false);
                     DestroyWindow(hwnd);
                 } else {
@@ -1289,9 +1367,11 @@ fn update_drag(hwnd: HWND, session: &Session, state: &RefCell<Pane>, point: POIN
             ReleaseCapture();
         }
         let managed = paths.iter().all(|path| session.storage.is_item(path));
-        let on_desktop = paths
-            .iter()
-            .all(|path| session.storage.is_item(path) || windows::is_desktop_path(path));
+        let on_desktop = paths.iter().all(|path| {
+            session.storage.is_item(path)
+                || windows::is_desktop_path(path)
+                || windows::SystemFolder::from_path(path).is_some()
+        });
         let result = file_drag::start(hwnd, &session.drag, &paths, managed, on_desktop);
         state.borrow_mut().file_dragging = false;
         match result {
@@ -1472,24 +1552,29 @@ fn receive_drop(hwnd: HWND, session: &Session, state: &RefCell<Pane>, event: Dro
     let pane_id = state.borrow().layout.id;
     let mut failed = false;
     let mut incoming = Vec::new();
-    for source in event.paths.into_iter().filter(|path| path.is_absolute()) {
+    for source in event.paths {
+        let system_folder = windows::SystemFolder::from_path(&source).is_some();
+        if !source.is_absolute() && !system_folder {
+            continue;
+        }
         if incoming
             .iter()
             .any(|(previous, _): &(PathBuf, PathBuf)| same_path(previous, &source))
         {
             continue;
         }
-        let destination = if event.from.is_null() && !session.storage.is_item(&source) {
-            match session.storage.import(&source, pane_id) {
-                Ok(path) => path,
-                Err(_) => {
-                    failed = true;
-                    continue;
+        let destination =
+            if event.from.is_null() && !system_folder && !session.storage.is_item(&source) {
+                match session.storage.import(&source, pane_id) {
+                    Ok(path) => path,
+                    Err(_) => {
+                        failed = true;
+                        continue;
+                    }
                 }
-            }
-        } else {
-            source.clone()
-        };
+            } else {
+                source.clone()
+            };
         incoming.push((source, destination));
     }
     let mut point = event.point;
@@ -2045,26 +2130,37 @@ impl ShellIcon {
             _ => SHIL_JUMBO,
         };
         let icon = unsafe {
-            let found = !network
-                && SHGetFileInfoW(
-                    name.as_ptr(),
-                    0,
-                    &mut info,
-                    size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_SYSICONINDEX,
-                ) != 0;
-            let found = found
-                || SHGetFileInfoW(
-                    name.as_ptr(),
-                    if !network && path.is_dir() {
-                        FILE_ATTRIBUTE_DIRECTORY
-                    } else {
-                        FILE_ATTRIBUTE_NORMAL
-                    },
-                    &mut info,
-                    size_of::<SHFILEINFOW>() as u32,
-                    SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
-                ) != 0;
+            let found = if let Some(folder) = windows::SystemFolder::from_path(path) {
+                windows::ShellId::parse(Path::new(folder.parsing_name())).is_ok_and(|id| {
+                    SHGetFileInfoW(
+                        id.0.cast(),
+                        0,
+                        &mut info,
+                        size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_SYSICONINDEX | SHGFI_PIDL,
+                    ) != 0
+                })
+            } else {
+                (!network
+                    && SHGetFileInfoW(
+                        name.as_ptr(),
+                        0,
+                        &mut info,
+                        size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_SYSICONINDEX,
+                    ) != 0)
+                    || SHGetFileInfoW(
+                        name.as_ptr(),
+                        if !network && path.is_dir() {
+                            FILE_ATTRIBUTE_DIRECTORY
+                        } else {
+                            FILE_ATTRIBUTE_NORMAL
+                        },
+                        &mut info,
+                        size_of::<SHFILEINFOW>() as u32,
+                        SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+                    ) != 0
+            };
             if found {
                 SHGetImageList::<IImageList>(list_size as i32)
                     .and_then(|list| list.GetIcon(info.iIcon, ILD_TRANSPARENT.0))
@@ -2123,7 +2219,7 @@ mod tests {
         let _ole = OleApartment::enter().unwrap();
         let desktop = config_dir.join("桌面");
         fs::create_dir(&desktop).unwrap();
-        let session = Session::new(config.clone(), desktop.clone());
+        let session = Session::new(config.clone(), desktop.clone(), false);
         let app = TestWindow(unsafe {
             let window = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
@@ -2477,5 +2573,68 @@ mod tests {
         assert_eq!(first_state.borrow().selected_paths(&stored[0]), stored);
         restore_items(first.0, &session, &first_state, &stored);
         assert!(samples.iter().all(|path| path.is_file()));
+
+        use crate::windows::SystemFolder;
+        use ::windows::Win32::System::Ole::DROPEFFECT_LINK;
+        let folders = [
+            SystemFolder::Computer,
+            SystemFolder::RecycleBin,
+            SystemFolder::ControlPanel,
+        ]
+        .map(|folder| PathBuf::from(folder.parsing_name()));
+        let inbox = Rc::clone(&added_state.borrow().drops);
+        for folder in &folders {
+            let accepted = file_drag::deliver_files(
+                added.0,
+                ptr::null_mut(),
+                Rc::clone(&session.drag),
+                Rc::clone(&inbox),
+                std::slice::from_ref(folder),
+                false,
+            )
+            .unwrap();
+            assert_eq!(accepted, DROPEFFECT_LINK, "{}", folder.display());
+            assert!(!ShellIcon::load(folder, session.icon_size.get()).0.is_null());
+            assert!(!session.storage.is_item(folder));
+        }
+        let control_panel_alias = PathBuf::from("::{26EE0668-A00A-44D7-9371-BEB064C98683}");
+        assert_eq!(
+            file_drag::deliver_files(
+                added.0,
+                ptr::null_mut(),
+                Rc::clone(&session.drag),
+                inbox,
+                &[control_panel_alias],
+                false,
+            )
+            .unwrap(),
+            DROPEFFECT_LINK
+        );
+        assert_eq!(Layout::read(&config).unwrap().boxes[1].paths, folders);
+        let inbox = Rc::clone(&first_state.borrow().drops);
+        assert_eq!(
+            file_drag::deliver_files(
+                first.0,
+                added.0,
+                Rc::clone(&session.drag),
+                inbox,
+                &folders,
+                false,
+            )
+            .unwrap(),
+            DROPEFFECT_LINK
+        );
+        assert!(added_state.borrow().layout.paths.is_empty());
+        assert!(
+            folders
+                .iter()
+                .all(|path| first_state.borrow().layout.paths.contains(path))
+        );
+        restore_items(first.0, &session, &first_state, &folders);
+        assert!(
+            folders
+                .iter()
+                .all(|path| !first_state.borrow().layout.paths.contains(path))
+        );
     }
 }

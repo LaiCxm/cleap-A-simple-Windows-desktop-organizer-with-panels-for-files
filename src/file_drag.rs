@@ -27,10 +27,10 @@ use windows::{
         },
         UI::Shell::{
             BHID_DataObject, CFSTR_LOGICALPERFORMEDDROPEFFECT, CFSTR_PERFORMEDDROPEFFECT,
-            CFSTR_SHELLIDLIST, Common::ITEMIDLIST, DragQueryFileW, HDROP, IShellItem,
-            IShellItemArray, SHCreateItemFromParsingName, SHCreateShellItemArrayFromDataObject,
-            SHCreateShellItemArrayFromIDLists, SHCreateShellItemArrayFromShellItem, SHDoDragDrop,
-            SHParseDisplayName, SIGDN_FILESYSPATH,
+            DragQueryFileW, HDROP, IShellItem, IShellItemArray, SHCreateItemFromParsingName,
+            SHCreateShellItemArrayFromDataObject, SHCreateShellItemArrayFromIDLists,
+            SHCreateShellItemArrayFromShellItem, SHDoDragDrop, SIGDN, SIGDN_DESKTOPABSOLUTEPARSING,
+            SIGDN_FILESYSPATH,
         },
     },
     core::{HRESULT, PCWSTR, Ref, implement},
@@ -40,7 +40,10 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{GetCursorPos, PostMessageW, SendMessageW, WM_APP, WindowFromPoint},
 };
 
-use crate::{desktop, windows as local_windows};
+use crate::{
+    desktop,
+    windows::{self as local_windows, ShellId, SystemFolder},
+};
 
 pub const FILES_DROPPED: u32 = WM_APP + 2;
 pub const FILE_DRAG_HOVER: u32 = WM_APP + 3;
@@ -100,10 +103,15 @@ impl IDropTarget_Impl for FileTarget_Impl {
         effect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
         unsafe {
-            let accepted = if data.as_ref().is_some_and(supports_files) {
+            let items = data.as_ref().and_then(|data| read_selection(data).ok());
+            let accepted = if let Some(items) = items.filter(|items| !items.is_empty()) {
                 choose_effect(
                     *effect,
-                    self.reference_only || self.session.origin.get() != 0,
+                    self.reference_only
+                        || self.session.origin.get() != 0
+                        || items
+                            .iter()
+                            .any(|item| SystemFolder::from_path(item).is_some()),
                 )
             } else {
                 DROPEFFECT_NONE
@@ -148,13 +156,20 @@ impl IDropTarget_Impl for FileTarget_Impl {
         unsafe {
             PostMessageW(self.window.0, FILE_DRAG_HOVER, 0, 0);
             let from = self.session.origin.get() as RawWindow;
-            let allowed = choose_effect(*effect, self.reference_only || !from.is_null());
+            let allowed = *effect;
             *effect = DROPEFFECT_NONE;
+            let data = data.ok()?;
+            let paths = read_selection(data)?;
+            let has_system_folder = paths
+                .iter()
+                .any(|item| SystemFolder::from_path(item).is_some());
+            let allowed = choose_effect(
+                allowed,
+                self.reference_only || !from.is_null() || has_system_folder,
+            );
             if allowed == DROPEFFECT_NONE {
                 return Ok(());
             }
-            let data = data.ok()?;
-            let paths = read_file_selection(data)?;
             if !paths.is_empty() {
                 let event = DropEvent {
                     from,
@@ -179,7 +194,9 @@ impl IDropTarget_Impl for FileTarget_Impl {
                     // The target already moved the files. Tell Explorer never to
                     // delete the source paths, even when only part of the drop succeeded.
                     set_drop_effect(data, CFSTR_PERFORMEDDROPEFFECT, DROPEFFECT_NONE);
-                    if accepted == expected {
+                    if has_system_folder {
+                        *effect = allowed;
+                    } else if accepted == expected {
                         set_drop_effect(data, CFSTR_LOGICALPERFORMEDDROPEFFECT, DROPEFFECT_MOVE);
                     }
                 }
@@ -189,30 +206,36 @@ impl IDropTarget_Impl for FileTarget_Impl {
     }
 }
 
-fn supports_files(data: &IDataObject) -> bool {
+fn display_path(item: &IShellItem, kind: SIGDN) -> Option<PathBuf> {
     unsafe {
-        let shell_ids = RegisterClipboardFormatW(CFSTR_SHELLIDLIST) as u16;
-        (shell_ids != 0 && data.QueryGetData(&format(shell_ids)).is_ok())
-            || data.QueryGetData(&format(CF_HDROP.0)).is_ok()
+        let name = item.GetDisplayName(kind).ok()?;
+        let path = PathBuf::from(OsString::from_wide(name.as_wide()));
+        CoTaskMemFree(Some(name.0.cast()));
+        Some(path)
     }
 }
 
-fn read_file_selection(data: &IDataObject) -> windows::core::Result<Vec<PathBuf>> {
+fn read_selection(data: &IDataObject) -> windows::core::Result<Vec<PathBuf>> {
     unsafe {
         // A Shell item identifies the selected .lnk itself when a shortcut is dragged.
         if let Ok(items) = SHCreateShellItemArrayFromDataObject::<_, IShellItemArray>(data) {
             let mut paths = Vec::new();
             for index in 0..items.GetCount()? {
                 let item = items.GetItemAt(index)?;
-                if let Ok(name) = item.GetDisplayName(SIGDN_FILESYSPATH) {
-                    let path = PathBuf::from(OsString::from_wide(name.as_wide()));
-                    CoTaskMemFree(Some(name.0.cast()));
+                if let Some(path) = display_path(&item, SIGDN_FILESYSPATH) {
                     paths.push(path);
+                } else if let Some(folder) = display_path(&item, SIGDN_DESKTOPABSOLUTEPARSING)
+                    .as_deref()
+                    .and_then(SystemFolder::from_path)
+                {
+                    paths.push(folder.parsing_name().into());
                 }
             }
             return Ok(paths);
         }
-        let mut storage = data.GetData(&format(CF_HDROP.0))?;
+        let Ok(mut storage) = data.GetData(&format(CF_HDROP.0)) else {
+            return Ok(Vec::new());
+        };
         let paths = read_paths(HDROP(storage.u.hGlobal.0));
         ReleaseStgMedium(&mut storage);
         Ok(paths)
@@ -270,22 +293,9 @@ fn selection_data_object(paths: &[PathBuf]) -> windows::core::Result<IDataObject
     if let [path] = paths {
         return data_object(path);
     }
-    struct ItemId(*mut ITEMIDLIST);
-    impl Drop for ItemId {
-        fn drop(&mut self) {
-            unsafe { CoTaskMemFree(Some(self.0.cast())) };
-        }
-    }
     let ids = paths
         .iter()
-        .map(|path| {
-            let name = local_windows::wide(path);
-            let mut id = ItemId(std::ptr::null_mut());
-            unsafe {
-                SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id.0, 0, None)?;
-            }
-            Ok(id)
-        })
+        .map(|path| ShellId::parse(path))
         .collect::<windows::core::Result<Vec<_>>>()?;
     let pointers: Vec<_> = ids.iter().map(|id| id.0.cast_const()).collect();
     unsafe {
@@ -412,10 +422,8 @@ pub fn deliver_files(
     let data = selection_data_object(paths)?;
     let mut rect = windows_sys::Win32::Foundation::RECT::default();
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) };
-    let mut effect = if reference_only {
+    let mut effect = if reference_only || from.is_null() {
         DROPEFFECT_MOVE | DROPEFFECT_COPY | DROPEFFECT_LINK
-    } else if from.is_null() {
-        DROPEFFECT_MOVE
     } else {
         DROPEFFECT_LINK
     };

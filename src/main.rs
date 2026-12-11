@@ -26,8 +26,8 @@ fn main() {
 fn run() -> io::Result<()> {
     const USAGE: &str = "用法：cleap [--logon | --state-dir <目录>]";
     let mut arguments = std::env::args_os().skip(1);
-    let directory = match arguments.next() {
-        None => windows::state_dir()?,
+    let (directory, manage_desktop_icons) = match arguments.next() {
+        None => (windows::state_dir()?, true),
         Some(option) if option == "--logon" && arguments.next().is_none() => {
             // A logon task can run before Explorer creates the desktop window.
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -37,7 +37,7 @@ fn run() -> io::Result<()> {
                 }
                 thread::sleep(Duration::from_millis(500));
             }
-            windows::state_dir()?
+            (windows::state_dir()?, true)
         }
         Some(option) if option == "--state-dir" => {
             let path = arguments
@@ -46,7 +46,7 @@ fn run() -> io::Result<()> {
             if arguments.next().is_some() {
                 return Err(io::Error::other(USAGE));
             }
-            PathBuf::from(path)
+            (PathBuf::from(path), false)
         }
         _ => return Err(io::Error::other(USAGE)),
     };
@@ -58,7 +58,7 @@ fn run() -> io::Result<()> {
         .truncate(false)
         .open(directory.join("pane.lock"))?;
     match lock.try_lock() {
-        Ok(()) => pane::run(directory.join("pane.json")),
+        Ok(()) => pane::run(directory.join("pane.json"), manage_desktop_icons),
         Err(fs::TryLockError::WouldBlock) => Ok(()),
         Err(fs::TryLockError::Error(error)) => Err(error),
     }

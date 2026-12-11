@@ -123,6 +123,87 @@ impl Frame {
             ) != 0
         }
     }
+
+    pub fn size(&self) -> SIZE {
+        self.size
+    }
+
+    pub fn has_large_artwork(&self, minimum: i32) -> bool {
+        let mut bounds = [self.size.cx, self.size.cy, 0, 0];
+        for (i, &pixel) in self.pixels().iter().enumerate() {
+            if pixel >> 24 < 16 {
+                continue;
+            }
+            let x = i as i32 % self.size.cx;
+            let y = i as i32 / self.size.cx;
+            bounds[0] = bounds[0].min(x);
+            bounds[1] = bounds[1].min(y);
+            bounds[2] = bounds[2].max(x + 1);
+            bounds[3] = bounds[3].max(y + 1);
+        }
+        (bounds[2] - bounds[0]).max(bounds[3] - bounds[1]) > minimum
+    }
+
+    fn pixels(&self) -> &[u32] {
+        unsafe { slice::from_raw_parts(self.pixels, (self.size.cx * self.size.cy) as usize) }
+    }
+
+    pub fn resized(&self, width: i32, height: i32) -> Option<Self> {
+        if width <= 0 || height <= 0 {
+            return None;
+        }
+        let result = Self::new(ptr::null_mut(), width, height)?;
+        let source = self.pixels();
+        let pixels = unsafe { slice::from_raw_parts_mut(result.pixels, (width * height) as usize) };
+        for (y, row) in pixels.chunks_exact_mut(width as usize).enumerate() {
+            let (top, bottom) = sample_interval(y as i32, self.size.cy, height);
+            for (x, pixel) in row.iter_mut().enumerate() {
+                let (left, right) = sample_interval(x as i32, self.size.cx, width);
+                let mut sum = [0.0; 4];
+                for sy in top.floor() as usize..bottom.ceil() as usize {
+                    let wy = overlap(top, bottom, sy);
+                    for sx in left.floor() as usize..right.ceil() as usize {
+                        let weight = wy * overlap(left, right, sx);
+                        let sample = source[sy * self.size.cx as usize + sx];
+                        for (channel, total) in sum.iter_mut().enumerate() {
+                            *total += weight * ((sample >> (channel * 8)) & 255) as f32;
+                        }
+                    }
+                }
+                let area = (right - left) * (bottom - top);
+                *pixel = sum.iter().enumerate().fold(0, |value, (channel, total)| {
+                    value | (((total / area).round() as u32) << (channel * 8))
+                });
+            }
+        }
+        Some(result)
+    }
+
+    pub fn blend_at(&self, dc: HDC, x: i32, y: i32) -> bool {
+        let SIZE { cx, cy } = self.size;
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+            ..Default::default()
+        };
+        unsafe { GdiAlphaBlend(dc, x, y, cx, cy, self.dc, 0, 0, cx, cy, blend) != 0 }
+    }
+}
+
+fn sample_interval(pixel: i32, source: i32, destination: i32) -> (f32, f32) {
+    let scale = source as f32 / destination as f32;
+    if source >= destination {
+        (pixel as f32 * scale, ((pixel + 1) as f32 * scale).min(source as f32))
+    } else {
+        // A one-pixel footprint centered on the sample gives linear interpolation.
+        let start = ((pixel as f32 + 0.5) * scale - 0.5).clamp(0.0, (source - 1) as f32);
+        (start, start + 1.0)
+    }
+}
+
+fn overlap(start: f32, end: f32, pixel: usize) -> f32 {
+    end.min((pixel + 1) as f32) - start.max(pixel as f32)
 }
 
 impl Drop for Frame {
@@ -157,5 +238,19 @@ mod tests {
         assert_eq!(premultiplied(0, 0xf3f3f3), 0x0c00_0000);
         assert_eq!(premultiplied(0xfafcfe, 0xfafcfe), 0xfffa_fcfe);
         assert_eq!(premultiplied(0x808080, 0xffffff), 0x8080_8080);
+    }
+
+    #[test]
+    fn icon_scaling_preserves_premultiplied_color_at_transparent_edges() {
+        let source = Frame::render(ptr::null_mut(), 2, 1, |dc, matte| unsafe {
+            let matte = u32::from(matte) * 0x010101;
+            SetPixelV(dc, 0, 0, 0x000000ff);
+            SetPixelV(dc, 1, 0, matte);
+        })
+        .unwrap();
+        let smaller = source.resized(1, 1).unwrap();
+        assert_eq!(smaller.pixels(), &[0x8080_0000]);
+        let larger = source.resized(3, 1).unwrap();
+        assert_eq!(larger.pixels(), &[0xffff_0000, 0x8080_0000, 0]);
     }
 }

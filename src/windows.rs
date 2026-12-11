@@ -7,13 +7,14 @@ use std::{
     ptr,
 };
 
+use serde::{Deserialize, Serialize};
 use windows_sys::{
     Win32::{
         System::Com::CoTaskMemFree,
         UI::{
             Shell::{
-                FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_PublicDesktop,
-                SHGetKnownFolderPath, ShellExecuteW,
+                FOLDERID_Desktop, FOLDERID_LocalAppData, FOLDERID_PublicDesktop, SEE_MASK_IDLIST,
+                SHELLEXECUTEINFOW, SHGetKnownFolderPath, ShellExecuteExW, ShellExecuteW,
             },
             WindowsAndMessaging::{MB_ICONERROR, MessageBoxW, SW_SHOWNORMAL},
         },
@@ -21,11 +22,80 @@ use windows_sys::{
     core::GUID,
 };
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum SystemFolder {
+    Computer,
+    RecycleBin,
+    ControlPanel,
+}
+
+impl SystemFolder {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let name = path.as_os_str();
+        for folder in [Self::Computer, Self::RecycleBin, Self::ControlPanel] {
+            if name.eq_ignore_ascii_case(folder.parsing_name()) {
+                return Some(folder);
+            }
+        }
+        // Explorer can expose Control Panel under either the desktop or This PC.
+        [
+            "::{26EE0668-A00A-44D7-9371-BEB064C98683}",
+            r"::{26EE0668-A00A-44D7-9371-BEB064C98683}\0",
+            "::{21EC2020-3AEA-1069-A2DD-08002B30309D}",
+            r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\::{21EC2020-3AEA-1069-A2DD-08002B30309D}",
+        ]
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+        .then_some(Self::ControlPanel)
+    }
+
+    pub fn parsing_name(self) -> &'static str {
+        match self {
+            Self::Computer => "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}",
+            Self::RecycleBin => "::{645FF040-5081-101B-9F08-00AA002F954E}",
+            Self::ControlPanel => "::{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}",
+        }
+    }
+
+    pub fn desktop_icon_value(self) -> &'static str {
+        self.parsing_name().trim_start_matches("::")
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Computer => "此电脑",
+            Self::RecycleBin => "回收站",
+            Self::ControlPanel => "控制面板",
+        }
+    }
+}
+
+pub struct ShellId(pub *mut ::windows::Win32::UI::Shell::Common::ITEMIDLIST);
+
+impl ShellId {
+    pub fn parse(path: &Path) -> ::windows::core::Result<Self> {
+        use ::windows::{Win32::UI::Shell::SHParseDisplayName, core::PCWSTR};
+        let name = wide(path);
+        let mut id = Self(ptr::null_mut());
+        unsafe { SHParseDisplayName(PCWSTR(name.as_ptr()), None, &mut id.0, 0, None)? };
+        Ok(id)
+    }
+}
+
+impl Drop for ShellId {
+    fn drop(&mut self) {
+        unsafe { CoTaskMemFree(self.0.cast()) };
+    }
+}
+
 pub fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {
     value.as_ref().encode_wide().chain([0]).collect()
 }
 
 pub fn display_name(path: &Path) -> Cow<'_, str> {
+    if let Some(folder) = SystemFolder::from_path(path) {
+        return Cow::Borrowed(folder.label());
+    }
     let name = if path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk") || ext.eq_ignore_ascii_case("url"))
@@ -79,6 +149,22 @@ pub fn is_desktop_path(path: &Path) -> bool {
 
 pub fn open(path: &Path) -> io::Result<()> {
     let verb = wide("open");
+    if let Some(folder) = SystemFolder::from_path(path) {
+        let id = ShellId::parse(Path::new(folder.parsing_name())).map_err(io::Error::other)?;
+        let mut command = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_IDLIST,
+            lpVerb: verb.as_ptr(),
+            nShow: SW_SHOWNORMAL,
+            lpIDList: id.0.cast(),
+            ..Default::default()
+        };
+        return if unsafe { ShellExecuteExW(&mut command) } != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        };
+    }
     let path = wide(path);
     // ShellExecute resolves shortcuts and opens registered file types in their default apps.
     let result = unsafe {
